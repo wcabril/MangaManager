@@ -33,6 +33,8 @@ namespace MangaManager
         bool _isAnimeUnitedAdmin = false;
         // Catálogo da nuvem na última leitura. Null = não deu para perguntar.
         HashSet<string>? _cloudMangaNames;
+        // Ligada enquanto o construtor preenche os campos a partir das settings.
+        bool _carregandoConfiguracoes = true;
 
         // Constantes para detecção de USB
         private const int WM_DEVICECHANGE = 0x0219;
@@ -93,15 +95,22 @@ namespace MangaManager
                 Properties.Settings.Default.Save();
             };
 
-            // Carrega configurações do AnimeUnited (a API URL vem fixa nas settings)
-            AnimeUnitedEmailBox.Text = Properties.Settings.Default.AnimeUnitedUserEmail;
-            AnimeUnitedEmailBox.LostFocus += (s, e) => RefreshAnimeUnitedAdminStatus();
-
+            // Carrega configurações do AnimeUnited (a API URL vem fixa nas settings).
+            //
+            // A chave vem ANTES do email, e com a trava ligada: preencher o email
+            // dispara o TextChanged, que grava os dois campos de uma vez. Com o
+            // campo da chave ainda vazio, era a chave guardada que ia embora — a
+            // cada abertura do app.
+            string savedKey = Properties.Settings.Default.AnimeUnitedApiKey ?? "";
             // O valor que vem compilado é só um marcador; mostrá-lo no campo faria
             // parecer que existe uma chave configurada.
-            string savedKey = Properties.Settings.Default.AnimeUnitedApiKey ?? "";
             AnimeUnitedApiKeyBox.Password =
                 savedKey.StartsWith("TROQUE", StringComparison.OrdinalIgnoreCase) ? "" : savedKey;
+
+            AnimeUnitedEmailBox.Text = Properties.Settings.Default.AnimeUnitedUserEmail;
+            _carregandoConfiguracoes = false;
+
+            AnimeUnitedEmailBox.LostFocus += (s, e) => RefreshAnimeUnitedAdminStatus();
             AnimeUnitedApiKeyBox.LostFocus += (s, e) =>
             {
                 AnimeUnitedFields_Changed(s, e);
@@ -791,11 +800,34 @@ namespace MangaManager
                 sizeLabel: $"Kindle {GetKccProfile()}, {w}×{h}");
         }
 
-        private async Task ProcessImages(int maxW, int maxH, bool applyEInk,
-                                         string outputFolder, string sizeLabel)
+        // ⚙☁ Os dois alvos numa tecla só.
+        //
+        // Em sequência, e não em paralelo: as duas passadas leem as mesmas páginas
+        // de origem e redimensionam no mesmo processador, então disputariam disco e
+        // CPU sem terminar antes — e as duas barras de progresso escreveriam na
+        // mesma linha. Cada uma grava na sua pasta, então nenhuma atrapalha a outra.
+        private async void ProcessBoth_Click(object sender, RoutedEventArgs e)
+        {
+            var (w, h) = GetKindleDimensions();
+            bool ok = await ProcessImages(w, h, applyEInk: true, outputFolder: KindleFolderName,
+                sizeLabel: $"Kindle {GetKccProfile()}, {w}×{h}");
+
+            // Cancelar a primeira passada cancela as duas: sem isto o ⏹ só pularia
+            // para a nuvem, que é o contrário do que quem cancelou pediu.
+            if (!ok) return;
+
+            int max = GetCloudMaxPixels();
+            await ProcessImages(max, max, applyEInk: false, outputFolder: CloudFolderName,
+                sizeLabel: max > 0 ? $"cloud, max {max}px" : "cloud, original size");
+        }
+
+        // Devolve false quando não havia o que fazer ou o usuário cancelou — é o que
+        // o botão dos dois alvos consulta antes de começar a segunda passada.
+        private async Task<bool> ProcessImages(int maxW, int maxH, bool applyEInk,
+                                               string outputFolder, string sizeLabel)
         {
             var path = GetSelectedPath();
-            if (path == null) return;
+            if (path == null) return false;
 
             string outputRoot = Path.Combine(path, outputFolder);
 
@@ -816,7 +848,7 @@ namespace MangaManager
             if (images.Length == 0)
             {
                 Log("No images found. Please extract first.");
-                return;
+                return false;
             }
 
             // Em andamento: página que já existe na saída DESTE alvo e é mais nova que a
@@ -845,6 +877,7 @@ namespace MangaManager
             BtnOpenKCC.IsEnabled = false;
             BtnResize.IsEnabled = false;
             BtnCloud.IsEnabled = false;
+            BtnBoth.IsEnabled = false;
             var token = StartOperation();
 
             await Task.Run(() =>
@@ -1011,10 +1044,13 @@ namespace MangaManager
                     BtnOpenKCC.IsEnabled = true;
                     BtnResize.IsEnabled = true;
                     BtnCloud.IsEnabled = true;
+                    BtnBoth.IsEnabled = true;
                     EndOperation();
                     RefreshSelectedStatus();
                 });
             });
+
+            return !token.IsCancellationRequested;
         }
 
         // Qualidade do JPEG gravado pelo processamento.
@@ -3139,6 +3175,9 @@ $@"<?xml version=""1.0"" encoding=""utf-8""?>
         private void AnimeUnitedFields_Changed(object sender, System.Windows.RoutedEventArgs e)
         {
             if (AnimeUnitedEmailBox == null) return;
+            // Preencher os campos na abertura não é o usuário editando: gravar aqui
+            // salvaria o estado pela metade por cima do que estava guardado.
+            if (_carregandoConfiguracoes) return;
 
             Properties.Settings.Default.AnimeUnitedUserEmail = AnimeUnitedEmailBox.Text.Trim();
 
@@ -3452,6 +3491,7 @@ $@"<?xml version=""1.0"" encoding=""utf-8""?>
 
             BtnResize.IsEnabled = hasImages;
             BtnCloud.IsEnabled  = hasImages;
+            BtnBoth.IsEnabled   = hasImages;
 
             BtnComicInfo.IsEnabled = hasImages;
             SetCheck(BtnComicInfo, hasComicInfo);
@@ -3459,10 +3499,12 @@ $@"<?xml version=""1.0"" encoding=""utf-8""?>
             BtnCleanup.IsEnabled = hasComicInfo;
             SetCheck(BtnCleanup, cleaned);
 
-            // Os dois processamentos ficam disponíveis após o cleanup. São destinos
-            // alternativos: o mesmo mangá vai para o Kindle ou para a nuvem.
+            // Os processamentos ficam disponíveis após o cleanup. Cada alvo grava na
+            // sua pasta, então o mesmo mangá pode ir para os dois — o botão duplo faz
+            // as duas passadas de uma vez.
             BtnResize.IsEnabled = cleaned;
             BtnCloud.IsEnabled  = cleaned;
+            BtnBoth.IsEnabled   = cleaned;
             string convertedDir = Path.Combine(mangaPath, "Converted");
             bool hasMobiInConverted = Directory.Exists(convertedDir) &&
                                       Directory.GetFiles(convertedDir, "*.mobi").Length > 0;
@@ -4165,6 +4207,7 @@ $@"<?xml version=""1.0"" encoding=""utf-8""?>
             BtnComicInfo.IsEnabled = false;
             BtnResize.IsEnabled = false;
             BtnCloud.IsEnabled = false;
+            BtnBoth.IsEnabled = false;
             BtnCleanup.IsEnabled = false;
             BtnOpenKCC.IsEnabled = false;
             BtnSendToKindle.IsEnabled = false;
