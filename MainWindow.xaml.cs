@@ -574,10 +574,9 @@ namespace MangaManager
                     g.DrawImage(seal, baseImg.Width - sealW - margin, margin, sealW, sealH);
                 }
 
-                string temp = cover + ".tmp";
+                string temp = TempOutputPath(cover);
                 SaveJpeg(canvas, temp, CoverJpegQuality, grayscale: false);
-                if (File.Exists(cover)) File.Delete(cover);
-                File.Move(temp, cover);
+                MoveIntoPlace(temp, cover);
                 return true;
             }
             catch (Exception ex)
@@ -642,6 +641,60 @@ namespace MangaManager
             }
             catch { }
         }
+
+        // ── Gravação do arquivo de saída ─────────────────────────────────────
+        // A página é escrita num temporário e só então renomeada por cima do
+        // destino, para que uma falha no meio não deixe meia página no lugar da
+        // inteira. Duas coisas no Windows atrapalham isso:
+        //
+        //  • o mesmo nome de temporário em toda execução — duas janelas do app
+        //    sobre a mesma biblioteca escreviam no MESMO .tmp e uma das duas
+        //    morria com "being used by another process";
+        //
+        //  • o antivírus e o indexador abrem o arquivo assim que ele aparece, e
+        //    seguram o handle por alguns milissegundos — tempo suficiente para o
+        //    rename seguinte falhar, mesmo sem ninguém mais mexendo ali.
+        //
+        // O nome único resolve o primeiro; a reespera resolve o segundo.
+
+        private static string TempOutputPath(string dest)
+        {
+            // 8 dígitos bastam para não colidir e são curtos o suficiente para não
+            // empurrar o caminho além do limite do Windows.
+            string marca = Guid.NewGuid().ToString("N")[..8];
+            return $"{dest}.{marca}.tmp";
+        }
+
+        // Tenta algumas vezes antes de desistir, com espera crescente: 50, 100,
+        // 200 e 400 ms. Quem segura o arquivo é um scanner, que solta sozinho.
+        private static void RetryOnSharingViolation(Action acao)
+        {
+            const int tentativas = 5;
+            for (int i = 1; ; i++)
+            {
+                try { acao(); return; }
+                catch (IOException) when (i < tentativas)
+                {
+                    System.Threading.Thread.Sleep(25 * (1 << i));
+                }
+                catch (UnauthorizedAccessException) when (i < tentativas)
+                {
+                    System.Threading.Thread.Sleep(25 * (1 << i));
+                }
+            }
+        }
+
+        private static void DeleteWithRetry(string file) =>
+            RetryOnSharingViolation(() => File.Delete(file));
+
+        // Substitui o destino pelo temporário. File.Move não sobrescreve em todas
+        // as versões, então o destino antigo sai primeiro.
+        private static void MoveIntoPlace(string temp, string dest) =>
+            RetryOnSharingViolation(() =>
+            {
+                if (File.Exists(dest)) File.Delete(dest);
+                File.Move(temp, dest);
+            });
 
         // ── Destinos disputados ──────────────────────────────────────────────
         // Um capítulo costuma trazer a mesma página em dois formatos: os grupos de
@@ -902,6 +955,9 @@ namespace MangaManager
                     }
                     else
                     {
+                        // Guardado fora do try para o finally poder varrer o temporário
+                        // quando a página falha no meio do caminho.
+                        string? tempCriado = null;
                         try
                         {
                             long sizeBefore = new FileInfo(img).Length;
@@ -936,7 +992,9 @@ namespace MangaManager
                                 // Grava num temporário para poder comparar antes de
                                 // substituir: quando a origem já é um JPEG, gravar direto
                                 // no destino destrói o original e não há como voltar atrás.
-                                string temp = dest + ".tmp";
+                                // O nome é sorteado a cada gravação: ver TempOutputPath.
+                                string temp = TempOutputPath(dest);
+                                tempCriado = temp;
 
                                 if (applyEInk)
                                 {
@@ -969,7 +1027,7 @@ namespace MangaManager
 
                                 if (semRedimensionar && tamNovo >= sizeBefore)
                                 {
-                                    File.Delete(temp);
+                                    DeleteWithRetry(temp);
                                     // A saída precisa da página mesmo assim: copia o
                                     // original como está, sem reencodar.
                                     File.Copy(img, keepDest, overwrite: true);
@@ -986,8 +1044,7 @@ namespace MangaManager
                                     continue;
                                 }
 
-                                if (File.Exists(dest)) File.Delete(dest);
-                                File.Move(temp, dest);
+                                MoveIntoPlace(temp, dest);
                                 // O original fica intacto na pasta do volume — é a origem
                                 // do outro alvo. O que sai é a mesma página gravada antes
                                 // em outro formato, aqui na saída.
@@ -1003,6 +1060,11 @@ namespace MangaManager
                             failed++;
                             if (failed <= 5)
                                 Dispatcher.Invoke(() => Log($"  ⚠ {Path.GetFileName(img)}: {ex.Message}"));
+                        }
+                        finally
+                        {
+                            // Página que falhou no meio não deixa .tmp para trás.
+                            if (tempCriado != null && File.Exists(tempCriado)) DeleteWithRetry(tempCriado);
                         }
                     }
 
